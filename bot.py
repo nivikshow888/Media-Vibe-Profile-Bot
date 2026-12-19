@@ -72,16 +72,31 @@ class ClaudeAI:
 
         self.client = AsyncAnthropic(api_key=api_key)
         self.model = model
+        self.thinking_off = True
 
     async def _ask(self, system: str, content, max_tokens: int, attempts: int = 2) -> str:
         """Запрос к Claude. Пустой ответ повторяем; если снова пусто — ошибка в логах."""
         for attempt in range(1, attempts + 1):
-            resp = await self.client.messages.create(
+            params = dict(
                 model=self.model,
                 max_tokens=max_tokens,
                 system=system,
                 messages=[{"role": "user", "content": content}],
             )
+            if self.thinking_off:
+                # Без «размышлений»: иначе модель может потратить весь лимит
+                # на внутренние рассуждения и не написать ответ.
+                params["thinking"] = {"type": "disabled"}
+            try:
+                resp = await self.client.messages.create(**params)
+            except Exception as e:
+                if self.thinking_off and "thinking" in str(e).lower():
+                    log.warning("Модель не принимает thinking=disabled, пробую без него")
+                    self.thinking_off = False
+                    params.pop("thinking")
+                    resp = await self.client.messages.create(**params)
+                else:
+                    raise
             text = "".join(
                 getattr(b, "text", "") for b in resp.content if getattr(b, "type", "") == "text"
             ).strip()
@@ -101,7 +116,7 @@ class ClaudeAI:
             f"Ответ клиента: {answer}\n\n"
             f"Что уточнить вариантами: {question['focus']}"
         )
-        raw = await self._ask(prompts.OPTIONS_SYSTEM, content, 1500)
+        raw = await self._ask(prompts.OPTIONS_SYSTEM, content, 4000)
         return _parse_options(raw)
 
     async def audit(self, answers: dict, image: bytes | None, media_type: str = "image/jpeg") -> str:
@@ -120,7 +135,7 @@ class ClaudeAI:
         else:
             text += "\n\n" + prompts.AUDIT_NO_SCREENSHOT_NOTE
         content.append({"type": "text", "text": text})
-        return await self._ask(prompts.AUDIT_SYSTEM, content, 6000)
+        return await self._ask(prompts.AUDIT_SYSTEM, content, 16000)
 
 
 # ------------------------------------------------------------ helpers --------
@@ -151,6 +166,10 @@ MENU_KB = ReplyKeyboardMarkup(
     keyboard=[[KeyboardButton(text=prompts.NEW_AUDIT_BUTTON)]],
     resize_keyboard=True,
 )
+
+RESTART_KB = InlineKeyboardMarkup(inline_keyboard=[[
+    InlineKeyboardButton(text=prompts.NEW_AUDIT_BUTTON, callback_data="restart")
+]])
 
 NO_PROFILE_KB = InlineKeyboardMarkup(inline_keyboard=[[
     InlineKeyboardButton(text="Профиля пока нет — собрать с нуля", callback_data="noprofile")
@@ -188,15 +207,15 @@ def build_router(ai) -> Router:
             result = await ai.audit(data.get("answers", {}), image, media_type)
         except Exception:
             log.exception("audit failed")
-            await message.answer(prompts.ERROR)
+            await message.answer(prompts.ERROR, reply_markup=RESTART_KB)
             return
         parts = split_message(result)
         if not parts:
-            await message.answer(prompts.ERROR)
+            await message.answer(prompts.ERROR, reply_markup=RESTART_KB)
             return
         for part in parts:
             await message.answer(part)
-        await message.answer(prompts.AFTER_AUDIT)
+        await message.answer(prompts.AFTER_AUDIT, reply_markup=RESTART_KB)
 
     @router.message(CommandStart())
     @router.message(F.text == prompts.NEW_AUDIT_BUTTON)
@@ -205,6 +224,12 @@ def build_router(ai) -> Router:
         await state.update_data(answers={})
         await message.answer(prompts.WELCOME, reply_markup=MENU_KB)
         await ask_question(message, state, 0)
+
+    @router.callback_query(F.data == "restart")
+    async def restart_button(call: CallbackQuery, state: FSMContext):
+        await call.answer()
+        await call.message.edit_reply_markup(reply_markup=None)
+        await start(call.message, state)
 
     @router.message(Survey.answering, F.text)
     async def on_answer(message: Message, state: FSMContext):
