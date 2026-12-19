@@ -73,14 +73,26 @@ class ClaudeAI:
         self.client = AsyncAnthropic(api_key=api_key)
         self.model = model
 
-    async def _ask(self, system: str, content, max_tokens: int) -> str:
-        resp = await self.client.messages.create(
-            model=self.model,
-            max_tokens=max_tokens,
-            system=system,
-            messages=[{"role": "user", "content": content}],
-        )
-        return "".join(b.text for b in resp.content if b.type == "text")
+    async def _ask(self, system: str, content, max_tokens: int, attempts: int = 2) -> str:
+        """Запрос к Claude. Пустой ответ повторяем; если снова пусто — ошибка в логах."""
+        for attempt in range(1, attempts + 1):
+            resp = await self.client.messages.create(
+                model=self.model,
+                max_tokens=max_tokens,
+                system=system,
+                messages=[{"role": "user", "content": content}],
+            )
+            text = "".join(
+                getattr(b, "text", "") for b in resp.content if getattr(b, "type", "") == "text"
+            ).strip()
+            if text:
+                return text
+            log.warning(
+                "Пустой ответ Claude (попытка %s): stop_reason=%s, блоки=%s",
+                attempt, resp.stop_reason, [getattr(b, "type", "?") for b in resp.content],
+            )
+            max_tokens *= 2  # частая причина — не хватило длины ответа
+        raise RuntimeError(f"Claude вернул пустой ответ (stop_reason={resp.stop_reason})")
 
     async def options(self, question: dict, answer: str, answers: dict) -> tuple[str, list[str]]:
         content = (
@@ -89,7 +101,7 @@ class ClaudeAI:
             f"Ответ клиента: {answer}\n\n"
             f"Что уточнить вариантами: {question['focus']}"
         )
-        raw = await self._ask(prompts.OPTIONS_SYSTEM, content, 600)
+        raw = await self._ask(prompts.OPTIONS_SYSTEM, content, 1500)
         return _parse_options(raw)
 
     async def audit(self, answers: dict, image: bytes | None, media_type: str = "image/jpeg") -> str:
@@ -108,7 +120,7 @@ class ClaudeAI:
         else:
             text += "\n\n" + prompts.AUDIT_NO_SCREENSHOT_NOTE
         content.append({"type": "text", "text": text})
-        return await self._ask(prompts.AUDIT_SYSTEM, content, 3000)
+        return await self._ask(prompts.AUDIT_SYSTEM, content, 6000)
 
 
 # ------------------------------------------------------------ helpers --------
@@ -178,7 +190,11 @@ def build_router(ai) -> Router:
             log.exception("audit failed")
             await message.answer(prompts.ERROR)
             return
-        for part in split_message(result):
+        parts = split_message(result)
+        if not parts:
+            await message.answer(prompts.ERROR)
+            return
+        for part in parts:
             await message.answer(part)
         await message.answer(prompts.AFTER_AUDIT)
 
